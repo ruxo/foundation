@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Diagnostics.CodeAnalysis;
+using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
 using System.Text.Json;
@@ -72,14 +73,17 @@ public static class HttpJsonExtension
         /// </summary>
         [PublicAPI]
         public async ValueTask<Outcome<T>> ExpectJson<T>(JsonSerializerOptions? options = null) {
-            using var _ = r;
             ErrorInfo? e;
             if (r.IsSuccessStatusCode)
+                // DeserializedJson disposes the response.
                 return Success(await r.DeserializedJson<T>(options).ConfigureAwait(false), out var v, out e)
                            ? v
                            : e.Wrap(INVALID_RESPONSE, "Invalid response");
 
-            return Fail(await r.Content.ReadAsString().ConfigureAwait(false), out e, out var body) ? e.Trace("Read response failed") : ExtractError<T>(body, options);
+            using (r)
+                return Fail(await r.Content.ReadAsString().ConfigureAwait(false), out e, out var body)
+                           ? e.Trace("Read response failed")
+                           : ExtractError<T>(r.StatusCode, r.ReasonPhrase, body, options);
         }
 
         /// <summary>
@@ -88,6 +92,10 @@ public static class HttpJsonExtension
         [PublicAPI]
         public async ValueTask<Outcome<Unit>> MustSucceed(JsonSerializerOptions? options = null) {
             using var _ = r;
+
+            // A known-empty body needs no read.
+            if (r is { IsSuccessStatusCode: true, Content.Headers.ContentLength: 0 }) return unit;
+
             if (Fail(await r.Content.ReadAsString().ConfigureAwait(false), out var e, out var body)) return e.Trace("From HTTP response");
 
             if (r.IsSuccessStatusCode){
@@ -95,7 +103,7 @@ public static class HttpJsonExtension
                     return new ErrorInfo(VALIDATION_FAILED, "Does not expect any response body.", data: body);
                 return unit;
             }
-            return ExtractError<Unit>(body, options);
+            return ExtractError<Unit>(r.StatusCode, r.ReasonPhrase, body, options);
         }
 
         [PublicAPI]
@@ -103,7 +111,12 @@ public static class HttpJsonExtension
             using (r)
                 return r.IsSuccessStatusCode
                            ? unit
-                           : ExtractError<Unit>(Success(await r.Content.ReadAsString().ConfigureAwait(false), out var body) ? body : string.Empty, options);
+                           : ExtractError<Unit>(r.StatusCode,
+                                                r.ReasonPhrase,
+                                                Success(await r.Content.ReadAsString().ConfigureAwait(false), out var body)
+                                                    ? body
+                                                    : string.Empty,
+                                                options);
         }
     }
 
@@ -125,17 +138,30 @@ public static class HttpJsonExtension
         public async ValueTask<Outcome<T>> DeserializedJson<T>(JsonSerializerOptions? options = null) {
             if (Fail(await task.ConfigureAwait(false), out var e, out var r))
                 return e.Trace("Read response failed");
-            using (r)
-                return await r.DeserializedJson<T>(options);
+            return await r.DeserializedJson<T>(options).ConfigureAwait(false); // disposes the response
         }
     }
 
-    public static Outcome<T> ExtractError<T>(string body, JsonSerializerOptions? options) {
-        if (Success(JsonDeserialize<ErrorInfo>(body, options), out var errorInfo))
-            if (!string.IsNullOrEmpty(errorInfo.Code))
-                return errorInfo.Trace("From HTTP response");
-        return new ErrorInfo(HTTP_ERROR, data: body);
+    /// <summary>
+    /// Interprets an error response body as an <see cref="ErrorInfo"/>, falling back to a
+    /// standard HTTP failure that preserves the status code.
+    /// </summary>
+    [PublicAPI]
+    public static Outcome<T> ExtractError<T>(HttpStatusCode status, string? reasonPhrase, string body, JsonSerializerOptions? options) {
+        if (Success(JsonDeserialize<ErrorInfo>(body, options), out var errorInfo) && !string.IsNullOrEmpty(errorInfo.Code))
+            return errorInfo.Trace("From HTTP response");
+        return HttpExtension.HttpError(status, reasonPhrase, body);
     }
+
+    /// <summary>
+    /// Status-less overload kept for backward compatibility. Prefer the overload taking
+    /// <see cref="HttpStatusCode"/>.
+    /// </summary>
+    [PublicAPI]
+    public static Outcome<T> ExtractError<T>(string body, JsonSerializerOptions? options)
+        => Success(JsonDeserialize<ErrorInfo>(body, options), out var errorInfo) && !string.IsNullOrEmpty(errorInfo.Code)
+               ? errorInfo.Trace("From HTTP response")
+               : ErrorInfo.New(HTTP_ERROR, data: body);
 
     [PublicAPI]
     public static ValueTask<Outcome<T>> DeserializedJson<T>(this Task<HttpResponseMessage> task, JsonSerializerOptions? options = null)
