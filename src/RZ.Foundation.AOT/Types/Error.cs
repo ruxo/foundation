@@ -233,8 +233,15 @@ public static class ErrorFrom
     public static ErrorInfo Exception(Exception e) {
         if (e is ErrorInfoException ei) return ei.ToErrorInfo();
 
-        var errorInfoAttr = e.GetType().GetCustomAttribute<ErrorInfoAttribute>()?.Code;
-        return new ErrorInfo(errorInfoAttr ?? UNHANDLED,
+        var code = e switch {
+            // HttpClient reports its own request timeout as a TaskCanceledException wrapping a TimeoutException (.NET 5+).
+            TaskCanceledException { InnerException: TimeoutException } => TIMEOUT,
+            OperationCanceledException                                 => CANCELLED,
+            TimeoutException                                           => TIMEOUT,
+
+            _ => e.GetType().GetCustomAttribute<ErrorInfoAttribute>()?.Code ?? UNHANDLED
+        };
+        return new ErrorInfo(code,
                              e.Message,
                              innerError: e.InnerException?.Apply(Exception),
                              subErrors: e.InnerException is AggregateException ae ? ae.InnerExceptions.Map(Exception) : null,

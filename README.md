@@ -57,12 +57,11 @@ An `Outcome<T>` is either a **success** carrying a `T` or a **failure** carrying
 
 ```csharp
 Outcome<int>  ok  = 42;                              // success, by implicit conversion
-Outcome<int>  bad = new ErrorInfo(NotFound, "no such row");  // failure, by implicit conversion
-Outcome<int>  bad2 = ErrorInfo.New(NotFound, "no such row");  // failure, by a helper function with location attached
+Outcome<int>  bad = ErrorInfo.New(StandardErrorCodes.InvalidRequest, "Invalid parameter");  // failure, by a helper function with location attached
 
 // Explicit factories when type inference needs a nudge:
 var a = SuccessOutcome(42);            // Outcome<int> success
-var b = FailedOutcome<int>(ErrorInfo.NotFound);
+var b = FailedOutcome<int>(ErrorInfo._NotFound());
 var u = UnitOutcome;                   // Outcome<Unit>, the "succeeded, nothing to return" case
 ```
 
@@ -71,7 +70,7 @@ A function returning `Outcome<T>` therefore reads naturally — just `return val
 
 ```csharp
 Outcome<int> Divide(int a, int b)
-    => b == 0 ? new ErrorInfo(InvalidRequest, "division by zero") : a / b;
+    => b == 0 ? ErrorInfo.New(StandardErrorCodes.InvalidRequest, "division by zero") : a / b;
 ```
 
 ## `ErrorInfo` — the structured replacement for `Exception`
@@ -93,7 +92,7 @@ Use the well-known codes from `StandardErrorCodes` (`NotFound`, `InvalidRequest`
 
 ```csharp
 var notFound = ErrorInfo.New(NotFound, "user 42 does not exist");
-var invalid  = new ErrorInfo(InvalidRequest, "email is required");
+var invalid  = ErrorInfo.New(InvalidRequest, "email is required");
 
 // Inspect:
 notFound.Is(NotFound);        // true
@@ -193,7 +192,7 @@ is to return a plain `Outcome<T>` and signal absence with a `NotFound` failure:
 ```csharp
 // Returns the user, or a NotFound failure if there is no such id.
 Outcome<User> FindUser(string id)
-    => TryLookup(id) is { } user ? user : ErrorInfo.NotFound;
+    => TryLookup(id) is { } user ? user : ErrorInfo._NotFound(); // note, function form for attaching location
 ```
 
 Callers that don't care about the distinction just forward like any other error. Callers that
@@ -325,19 +324,19 @@ var result = from u in FindUser(id)
 
 ## Helper cheat-sheet
 
-| Need                                    | Use                                            |
-|-----------------------------------------|------------------------------------------------|
-| Make a success / failure                | `SuccessOutcome(v)` / `FailedOutcome<T>(e)` (or just `return v;` / `return new ErrorInfo(code, msg);`) |
-| Happy-path guard                        | `if (Success(x, out var v, out var e))`        |
-| Forward an error early                  | `if (Fail(x, out var e, out var v)) return e.Trace();` |
-| Treat not-found as non-error            | `FailButNotFound(x, out var e, out var v)`     |
-| Turn a throwing call into an `Outcome`  | `TryCatch(() => ...)` / `TryCatch(async ...)`  |
-| Collapse to a value                     | `x.Match[README.md](src/RZ.Foundation/README.md)(onOk, onErr)` / `x.IfFail(default)`   |
-| Exit to exception-based code            | `x.Unwrap()` / `await ThrowIfError(task)`      |
-| Collect an async stream                 | `await TryCatch(stream).MakeList()` / `.MakeMutableList()` |
-| Build a structured error                | `ErrorInfo.New(code, message)` / `StandardErrorCodes` |
-| Add app-level trace while propagating   | `error.Trace()`                                |
-| Wrap a low-level error in context       | `error.Wrap(code, message)`                    |
+| Need                                   | Use                                                                                                    |
+|----------------------------------------|--------------------------------------------------------------------------------------------------------|
+| Make a success / failure               | `SuccessOutcome(v)` / `FailedOutcome<T>(e)` (or just `return v;` / `return ErrorInfo.New(code, msg);`) |
+| Happy-path guard                       | `if (Success(x, out var v, out var e))`                                                                |
+| Forward an error early                 | `if (Fail(x, out var e, out var v)) return e.Trace();`                                                 |
+| Treat not-found as non-error           | `FailButNotFound(x, out var e, out var v)`                                                             |
+| Turn a throwing call into an `Outcome` | `TryCatch(() => ...)` / `TryCatch(async ...)`                                                          |
+| Collapse to a value                    | `x.Match[README.md](src/RZ.Foundation/README.md)(onOk, onErr)` / `x.IfFail(default)`                   |
+| Exit to exception-based code           | `x.Unwrap()` / `await ThrowIfError(task)`                                                              |
+| Collect an async stream                | `await TryCatch(stream).MakeList()` / `.MakeMutableList()`                                             |
+| Build a structured error               | `ErrorInfo.New(code, message)` / `StandardErrorCodes`                                                  |
+| Add app-level trace while propagating  | `error.Trace()`                                                                                        |
+| Wrap a low-level error in context      | `error.Wrap(code, message)`                                                                            |
 
 ## Encryption (AES-GCM) ##
 
