@@ -41,11 +41,15 @@ public sealed class OutcomeTest
         await Assert.That(result).IsTrue();
     }
 
-    [Test]
+    [Test, DisplayName("The deprecated LanguageExt Error conversion still behaves while it exists")]
     public async ValueTask Convert_from_error() {
         var err = Error.New(123, "dummy");
 
+        // The implicit operator is [Obsolete] pending removal of LanguageExt Error support.
+        // This test guards its behaviour until then, and should be deleted with the operator.
+#pragma warning disable CS0618
         Outcome<string> result = err;
+#pragma warning restore CS0618
 
         await Assert.That(result.IsFail).IsTrue();
         await Assert.That(result.UnwrapError().Code).IsEqualTo(StandardErrorCodes.UNHANDLED);

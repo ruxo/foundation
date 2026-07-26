@@ -1,0 +1,244 @@
+= Specification: HTTP Extension Fixes and `Uri` Overloads
+Ruxo Zheng <ruxozheng@gmail.com>
+2026-07-26
+:toc:
+:toclevels: 3
+:sectnums:
+:source-highlighter: highlight.js
+
+== Status
+
+*Draft — awaiting review.* No implementation has started.
+
+== Background
+
+A code review of the HTTP extension modules found two bugs, four design concerns, and five minor issues:
+
+* `src/RZ.Foundation.AOT/Extensions/HttpExtension.cs` — `Outcome`-wrapped HTTP verbs (`Get`, `Post`, `Put`, `Patch`, `Delete`, `TrySend`) and response/content readers (`ReadString`, `ReadByteArray`, `ReadStream`).
+* `src/RZ.Foundation/Extensions/HttpExtensions.cs` — JSON-oriented helpers (`PostJson`, `PutJson`, `PatchJson`, `DeserializedJson`, `ExpectJson`, `MustSucceed`, `CheckSucceed`, `ExtractError`).
+
+In addition, all URL-accepting helper methods currently accept only `string` request URIs. Consumers holding a `System.Uri` must call `.ToString()`, which is both wasteful and lossy in intent.
+
+This specification covers fixing all eleven review findings and adding `System.Uri` overloads.
+
+== Goals
+
+. Fix the two correctness bugs (JSON options asymmetry, response leak on streaming failure).
+. Address the four design concerns (non-streaming `Get`, lost HTTP status code, silent `null` deserialization, cancellation reported as `unhandled`).
+. Clean up the five minor issues (missing `ConfigureAwait(false)`, `TrySend` naming, redundant double-dispose, `MustSucceed` buffering, missing `[PublicAPI]`).
+. Add `System.Uri` overloads to all eight URL-accepting helper methods.
+
+== Non-Goals
+
+* No renaming of any public method. `TrySend` keeps its name (see <<naming>>).
+* No support for `TiraxTech.Uri` — only `System.Uri`.
+* No change to the general `Outcome<T>`/`ErrorInfo` design.
+* No retry/resilience features.
+
+== Decisions Made During Design
+
+[cols="1,3"]
+|===
+|Decision |Resolution
+
+|Fix scope
+|All eleven review findings.
+
+|`TrySend` naming inconsistency
+|Keep the name. A plain `Send` extension member can never be invoked because the instance method `HttpClient.Send` always wins during overload resolution. Document this rationale in the XML doc comment.
+
+|Cancellation error mapping
+|Implement globally in `ErrorFrom.Exception` so the whole library benefits, not only the HTTP helpers.
+
+|`Uri` overload scope
+|All eight URL-accepting methods: `Get`, `Post`, `Put`, `Patch`, `Delete` (AOT) and `PostJson`, `PutJson`, `PatchJson` (main library).
+
+|Streaming support shape
+|Add a `HttpCompletionOption` overload of `Get`, mirroring `HttpClient.GetAsync`. No new `GetStream` concept.
+
+|Implementation style for verbs
+|Shared private wrapper (one `try`/`catch` site); all verb methods become one-line delegations.
+|===
+
+== Requirements
+
+[[s1]]
+=== S1 — `DeserializedJson` must default to `RzRecommendedJsonOptions` and reject `null` bodies
+
+*File:* `src/RZ.Foundation/Extensions/HttpExtensions.cs`
+
+`DeserializedJson<T>` currently passes a possibly-`null` `JsonSerializerOptions` directly to `ReadFromJsonAsync<T>`, which then falls back to `JsonSerializerDefaults.Web`. Meanwhile `PostJson`/`PutJson`/`PatchJson` serialize with `options ?? RzRecommendedJsonOptions`. A round trip through the library's own helpers therefore serializes with RZ settings but deserializes with Web settings, breaking polymorphic types that rely on `RzJsonDerivedTypeAttribute`.
+
+Requirements:
+
+. `DeserializedJson<T>` (and any other deserialization site in the file) must use `options ?? RzRecommendedJsonOptions`.
+. When `ReadFromJsonAsync<T>` returns `null` (e.g., a literal `null` JSON body), the outcome must be a failure: `ErrorInfo(InvalidResponse, "Response body is null")`. It must never produce a "successful" `Outcome<T>` wrapping `null`.
+
+[[s2]]
+=== S2 — `ReadStream` must not leak the response on failure
+
+*File:* `src/RZ.Foundation.AOT/Extensions/HttpExtension.cs`
+
+`ReadString` and `ReadByteArray` dispose the `HttpResponseMessage` via `using`. `ReadStream` transfers ownership to `OwnedStream` on success, but on failure (non-success status code, or an exception while opening the content stream) it returns the error without disposing the response, leaking the connection.
+
+Requirements:
+
+. Both `ReadStream` variants (`extension(HttpResponseMessage)` and `extension(ValueTask<Outcome<HttpResponseMessage>>)`) must dispose the response on every failure path.
+. On success, ownership still transfers to `OwnedStream`; the response is disposed only when the returned stream is disposed.
+
+Ownership flow after the fix:
+
+[plantuml]
+----
+@startuml
+!theme blueprint
+start
+:await response;
+if (Outcome failed?) then (yes)
+  :return error;
+  stop
+endif
+if (Status success\nand stream opened?) then (yes)
+  :wrap in OwnedStream(stream, response);
+  note right
+    Response stays alive;
+    disposed with the stream.
+  end note
+  :return stream;
+  stop
+else (no)
+  :dispose response;
+  :return error;
+  stop
+endif
+@enduml
+----
+
+[[s3]]
+=== S3 — Streaming `Get` overload
+
+*File:* `src/RZ.Foundation.AOT/Extensions/HttpExtension.cs`
+
+`Get` uses `HttpClient.GetAsync(uri, cancel)`, which defaults to `HttpCompletionOption.ResponseContentRead` and buffers the entire body before returning. This defeats the purpose of `ReadStream`/`OwnedStream` for large downloads.
+
+Requirements:
+
+. Add overload `Get(string? requestUri, HttpCompletionOption completionOption, CancellationToken cancel = default)`.
+. Add the matching `Get(Uri? requestUri, HttpCompletionOption completionOption, CancellationToken cancel = default)` overload (see <<s6>>).
+. Existing `Get` overloads keep the buffering default, matching `HttpClient` behavior.
+
+[[s4]]
+=== S4 — Unified HTTP error shape; `ExtractError` preserves the status code
+
+*Files:* both extension files; new shared helper in the AOT project.
+
+The AOT `Read` helper builds a failure `ErrorInfo` containing `StatusCode` and `ReasonPhrase`, while `ExtractError` in the main library builds `new ErrorInfo(HTTP_ERROR, data: body)` with no message and no status code. Callers of `ExpectJson`/`MustSucceed`/`CheckSucceed` cannot distinguish a 404 from a 500.
+
+Requirements:
+
+. Introduce one shared helper in the AOT project that builds the standard HTTP failure: code `HTTP_ERROR`, message `"({StatusCode}) HTTP failed"`, `data` = JSON of `StatusCode`, `ReasonPhrase`, and optionally `Body`. Because the solution defines no `InternalsVisibleTo` between the two projects, the helper must be `public` (annotated `[PublicAPI]`), e.g. a static method on the AOT `HttpExtension` class.
+. The AOT `Read` helper and all main-library error paths use this helper (no duplicated error construction).
+. Add overload `ExtractError<T>(HttpStatusCode status, string? reasonPhrase, string body, JsonSerializerOptions? options)`. Its fallback error must include the status code (and reason phrase, when available) via the shared helper.
+. Keep the existing `ExtractError<T>(string body, JsonSerializerOptions? options)` overload for compatibility; it produces the same error without a status code.
+. Annotate both overloads with `[PublicAPI]`.
+
+[[s5]]
+=== S5 — Cancellation and timeout mapping in `ErrorFrom.Exception`
+
+*File:* `src/RZ.Foundation.AOT/Types/Error.cs`
+
+`OperationCanceledException` currently maps to `UNHANDLED`, so callers cannot distinguish "caller cancelled" from a genuine fault. `StandardErrorCodes` already defines `CANCELLED` and `TIMEOUT`.
+
+Requirements (checked after the `ErrorInfoException` case, before the `ErrorInfoAttribute` lookup):
+
+. `TaskCanceledException` whose `InnerException` is `TimeoutException` maps to `TIMEOUT`. This is the shape `HttpClient` produces for request timeouts since .NET 5.
+. Any other `OperationCanceledException` (including `TaskCanceledException`) maps to `CANCELLED`.
+. `TimeoutException` maps to `TIMEOUT`.
+. Message, inner error, and stack-trace population stay the same as today.
+
+[plantuml]
+----
+@startuml
+!theme blueprint
+start
+:exception e;
+if (e is ErrorInfoException?) then (yes)
+  :ToErrorInfo();
+  stop
+endif
+if (e is TaskCanceledException\nwith inner TimeoutException?) then (yes)
+  :code = TIMEOUT;
+  stop
+endif
+if (e is OperationCanceledException?) then (yes)
+  :code = CANCELLED;
+  stop
+endif
+if (e is TimeoutException?) then (yes)
+  :code = TIMEOUT;
+  stop
+endif
+:code = [ErrorInfo] attribute or UNHANDLED;
+stop
+@enduml
+----
+
+[WARNING]
+.Behavior change
+====
+Consumers that currently match `UNHANDLED` for cancelled operations will observe `CANCELLED`/`TIMEOUT` after this change. This is intentional and must be called out in the release notes.
+====
+
+[[s6]]
+=== S6 — `System.Uri` overloads for all URL-accepting methods
+
+*Files:* both extension files.
+
+Requirements:
+
+. Every URL-accepting helper gains a `Uri?` overload with otherwise identical signature and semantics:
+* AOT: `Get` (both completion-option variants), `Post`, `Put`, `Patch`, `Delete`.
+* Main library: `PostJson`, `PutJson`, `PatchJson`.
+. `Uri?` parameters are nullable, matching the underlying `HttpClient` methods.
+. `Uri` overloads carry no `[StringSyntax]`/`[UriString]` attributes (string-only annotations).
+. *Implementation style (approved):* one private wrapper holding the single `try`/`catch` that converts exceptions to `ErrorFrom.Exception`; every verb overload becomes a one-line delegation, e.g. `Wrap(() => http.GetAsync(requestUri, cancel))`. This also removes the existing duplication across the string-based verbs. Each extension file keeps its own private wrapper (there is no `InternalsVisibleTo` between the projects, and a private one-liner is not worth a public API).
+
+[[s7]]
+=== S7 — Minor cleanups
+
+. *`ConfigureAwait(false)`* on every `await` in both extension files (the AOT file currently has none; the main file misses one site).
+. *`MustSucceed` buffering:* when the response indicates success and `Content.Headers.ContentLength` is `0`, short-circuit to success without reading the body. The body is still read when the length is unknown or greater than zero.
+. *Double-dispose removal:* in the `ValueTask<Outcome<HttpResponseMessage>>` reader helpers, exactly one owner disposes the response. The inner per-response readers (`ReadString`, `ReadByteArray` on `HttpResponseMessage`) own disposal; outer helpers must not wrap the response in `using` as well. The same applies to `ExpectJson` delegating to `DeserializedJson` and to the task-based `DeserializedJson` overload in the main library.
+[[naming]]
+. *`TrySend` naming:* keep the name; extend the XML doc comment to state that a `Send` extension member would be shadowed by the `HttpClient.Send` instance method and therefore unreachable.
+
+== Compatibility
+
+[cols="1,3"]
+|===
+|Area |Impact
+
+|Source compatibility
+|Unaffected. All changes are additive overloads or internal fixes. Adding `Uri` overloads cannot make existing `string` call sites ambiguous, and `null` literal call sites do not exist for these helpers in practice (both `string` and `Uri` overloads would be ambiguous for a bare `null`; callers must cast, as with `HttpClient` itself).
+
+|Binary compatibility
+|Unaffected; no signatures change.
+
+|Behavior
+|Three deliberate changes: (1) `DeserializedJson` now defaults to `RzRecommendedJsonOptions`; (2) `null` deserialization results become failures; (3) cancellations/timeouts map to `CANCELLED`/`TIMEOUT` instead of `UNHANDLED`. All three must appear in release notes.
+|===
+
+== Testing Overview
+
+Detailed test cases will be specified in a separate test-plan document. In summary:
+
+* AOT test project (TUnit): response disposal on `ReadStream` failure paths, streaming `Get` overload pass-through, `Uri` overload pass-through, cancellation/timeout code mapping.
+* Main test project (xUnit.v3 + FluentAssertions): JSON options defaulting (polymorphic round trip), `null` body handling, status-code preservation in `ExtractError`, `MustSucceed` short-circuit.
+* Existing coverage: only `HttpTrySendTest` (TrySend cancellation and success paths) — no overlap with the above.
+
+== Execution Plan Documents
+
+Two companion documents will follow in this directory once this specification is approved:
+
+. `20260726-http-extensions-dev-plan.adoc` — developer-facing plan with exact modification locations.
+. `20260726-http-extensions-test-plan.adoc` — test-case ideas (no test code), checked against existing coverage for duplication.

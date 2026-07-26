@@ -1,0 +1,288 @@
+= Developer Plan: HTTP Extension Fixes and `Uri` Overloads
+Ruxo Zheng <ruxozheng@gmail.com>
+2026-07-26
+:toc:
+:toclevels: 3
+:sectnums:
+:source-highlighter: highlight.js
+
+== Scope
+
+Implements the specification `20260726-http-extensions-fixes-and-uri-overloads.adoc` (requirements S1–S7). Companion test plan: `20260726-http-extensions-test-plan.adoc`.
+
+Line numbers below refer to the files as of commit `b2219af`.
+
+*Build and verify commands:*
+
+[source,bash]
+----
+dotnet build RZ.Foundation.slnx
+dotnet test RZ.Foundation.slnx
+----
+
+*Do not commit* — the repository owner reviews and commits manually.
+
+== Task Overview
+
+[plantuml]
+----
+@startuml
+!theme blueprint
+skinparam shadowing false
+rectangle "T1\nException mapping\n(Error.cs)" as T1
+rectangle "T2\nHttpError helper\n(AOT HttpExtension.cs)" as T2
+rectangle "T3\nAOT extension rework\n(wrapper, Uri, streaming, leak)" as T3
+rectangle "T4\nMain-library rework\n(JSON fixes, Uri, ExtractError)" as T4
+rectangle "T5\nTests\n(see test plan)" as T5
+T1 --> T3
+T2 --> T3
+T2 --> T4
+T3 --> T5
+T4 --> T5
+@enduml
+----
+
+T1 and T2 are independent of each other. T3 depends on both; T4 depends on T2.
+
+== T1 — Cancellation/timeout mapping in `ErrorFrom.Exception` (spec S5)
+
+*Modify:* `src/RZ.Foundation.AOT/Types/Error.cs`, method `ErrorFrom.Exception(Exception e)` (lines 233–242).
+
+Replace the code-selection logic. The `ErrorInfoException` early return stays first; the new cases come before the `ErrorInfoAttribute` lookup. Message, `innerError`, `subErrors`, and `stack` population are unchanged.
+
+[source,csharp]
+----
+public static ErrorInfo Exception(Exception e) {
+    if (e is ErrorInfoException ei) return ei.ToErrorInfo();
+
+    var code = e switch {
+        TaskCanceledException { InnerException: TimeoutException } => TIMEOUT, // HttpClient request timeout (.NET 5+)
+        OperationCanceledException                                 => CANCELLED,
+        TimeoutException                                           => TIMEOUT,
+        _ => e.GetType().GetCustomAttribute<ErrorInfoAttribute>()?.Code ?? UNHANDLED
+    };
+    return new ErrorInfo(code,
+                         e.Message,
+                         innerError: e.InnerException?.Apply(Exception),
+                         subErrors: e.InnerException is AggregateException ae ? ae.InnerExceptions.Map(Exception) : null,
+                         stack: e.StackTrace);
+}
+----
+
+Do not change `Exception(Error e)` (line 250) in this pass; it routes through the same attribute logic for LanguageExt errors and is out of scope.
+
+== T2 — Shared HTTP failure builder (spec S4)
+
+*Modify:* `src/RZ.Foundation.AOT/Extensions/HttpExtension.cs` — add a public static helper to the `HttpExtension` class (outside the `extension(...)` blocks). Requires `using System.Net;`.
+
+[source,csharp]
+----
+[PublicAPI]
+public static ErrorInfo HttpError(HttpStatusCode status, string? reasonPhrase, string? body = null)
+    => new(HTTP_ERROR, $"({status}) HTTP failed",
+           data: ToJson(("StatusCode", status.ToString()),
+                        ("ReasonPhrase", reasonPhrase),
+                        ("Body", body)));
+----
+
+Note: `ToJson` (AOT `Prelude.cs:101`) accepts `(string, JsonNode?)` pairs and writes `null` values as JSON `null`; a `null` body therefore appears as `"Body": null`, which is acceptable.
+
+== T3 — AOT `HttpExtension.cs` rework (spec S2, S3, S6, S7)
+
+*Modify:* `src/RZ.Foundation.AOT/Extensions/HttpExtension.cs` throughout.
+
+=== T3.1 — Private wrapper + verb one-liners + `Uri` overloads (S6)
+
+Add one private helper to the `HttpExtension` class:
+
+[source,csharp]
+----
+static async ValueTask<Outcome<HttpResponseMessage>> Wrap(Func<Task<HttpResponseMessage>> call) {
+    try {
+        return await call().ConfigureAwait(false);
+    }
+    catch (Exception e) {
+        return ErrorFrom.Exception(e);
+    }
+}
+----
+
+Rewrite the six `HttpClient` methods (lines 11–68) as delegations and add the `Uri` counterparts. The `string` overloads keep their `[StringSyntax("Uri"), UriString(...)]` attributes; the `Uri` overloads have none. Full target surface of the `extension(HttpClient http)` block:
+
+[source,csharp]
+----
+public ValueTask<Outcome<HttpResponseMessage>> Get([StringSyntax("Uri"), UriString("GET")] string? requestUri, CancellationToken cancel = default)
+    => Wrap(() => http.GetAsync(requestUri, cancel));
+
+public ValueTask<Outcome<HttpResponseMessage>> Get([StringSyntax("Uri"), UriString("GET")] string? requestUri, HttpCompletionOption completionOption, CancellationToken cancel = default)
+    => Wrap(() => http.GetAsync(requestUri, completionOption, cancel));
+
+public ValueTask<Outcome<HttpResponseMessage>> Get(Uri? requestUri, CancellationToken cancel = default)
+    => Wrap(() => http.GetAsync(requestUri, cancel));
+
+public ValueTask<Outcome<HttpResponseMessage>> Get(Uri? requestUri, HttpCompletionOption completionOption, CancellationToken cancel = default)
+    => Wrap(() => http.GetAsync(requestUri, completionOption, cancel));
+
+public ValueTask<Outcome<HttpResponseMessage>> Post([StringSyntax("Uri"), UriString("POST")] string? requestUri, HttpContent? content, CancellationToken cancel = default)
+    => Wrap(() => http.PostAsync(requestUri, content, cancel));
+
+public ValueTask<Outcome<HttpResponseMessage>> Post(Uri? requestUri, HttpContent? content, CancellationToken cancel = default)
+    => Wrap(() => http.PostAsync(requestUri, content, cancel));
+
+// Put, Patch, Delete: same pattern as Post/Get respectively
+// (Put/Patch carry HttpContent? content; Delete matches Get's parameter shape without completion option)
+
+public ValueTask<Outcome<HttpResponseMessage>> TrySend(HttpRequestMessage request, CancellationToken cancel = default)
+    => Wrap(() => http.SendAsync(request, cancel));
+----
+
+Keep `[PublicAPI]` on every public member. The two new `Get` completion-option overloads implement spec S3.
+
+Extend the `TrySend` XML doc comment (S7.4):
+
+[source,csharp]
+----
+/// <summary>
+/// Sends the request and captures any exception as a failed <see cref="Outcome{T}"/>.
+/// Named <c>TrySend</c> rather than <c>Send</c> because an extension member named <c>Send</c>
+/// would be shadowed by the <see cref="HttpClient.Send(HttpRequestMessage)"/> instance method
+/// and could never be invoked.
+/// </summary>
+----
+
+=== T3.2 — `ReadStream` leak fix (S2)
+
+`extension(HttpResponseMessage r)`, method `ReadStream` (lines 135–138): dispose the response on failure.
+
+[source,csharp]
+----
+public async ValueTask<Outcome<Stream>> ReadStream() {
+    if (Fail(await r.Read(c => c.ReadStream(), "Read stream failed").ConfigureAwait(false), out var e, out var stream)) {
+        r.Dispose();
+        return e;
+    }
+    return OwnedStream.Of(stream, r);
+}
+----
+
+`extension(ValueTask<Outcome<HttpResponseMessage>> task)`, method `ReadStream` (lines 161–169): no structural change needed once the inner method handles disposal on both paths — the existing delegation plus the `catch` remains. Update the comment to state that `r.ReadStream()` now owns the response on every path.
+
+=== T3.3 — Ownership cleanup in the `ValueTask` reader helper (S7.3)
+
+Method `Read<T>` in `extension(ValueTask<Outcome<HttpResponseMessage>> task)` (lines 143–152): the inner readers (`ReadString`, `ReadByteArray` on `HttpResponseMessage`) already dispose the response via `using`, so drop the outer `using`:
+
+[source,csharp]
+----
+async ValueTask<Outcome<T>> Read<T>(Func<HttpResponseMessage, ValueTask<Outcome<T>>> reader) {
+    try {
+        if (Fail(await task.ConfigureAwait(false), out var e, out var r)) return e.Trace("Read response failed");
+        return await reader(r).ConfigureAwait(false); // reader owns the response's disposal
+    }
+    catch (Exception e) {
+        return ErrorFrom.Exception(e);
+    }
+}
+----
+
+=== T3.4 — Use the shared failure builder (S4)
+
+Private `Read<T>` in `extension(HttpResponseMessage r)` (lines 106–111): replace the inline `ErrorInfo` construction with `HttpError(r.StatusCode, r.ReasonPhrase)`.
+
+=== T3.5 — `ConfigureAwait(false)` (S7.1)
+
+Add to every `await` in the file — the verb wrapper (already shown), all three `HttpContent` readers (lines 74–101), the `Read` helpers, and the readers in both response extensions.
+
+== T4 — Main library `HttpExtensions.cs` rework (spec S1, S4, S6, S7)
+
+*Modify:* `src/RZ.Foundation/Extensions/HttpExtensions.cs`. Add `using System.Net;` for `HttpStatusCode`.
+
+=== T4.1 — JSON verb wrapper + `Uri` overloads (S6)
+
+Add the same private `Wrap` helper as T3.1 to the `HttpExtensions` class (it cannot be shared — no `InternalsVisibleTo` between the projects, and it is not worth a public API). Rewrite `PostJson`/`PutJson`/`PatchJson` (lines 16–53) as delegations and add `Uri` overloads:
+
+[source,csharp]
+----
+public ValueTask<Outcome<HttpResponseMessage>> PostJson<T>([StringSyntax("Uri"), UriString("POST")] string? requestUri, T body, JsonSerializerOptions? options = null, CancellationToken cancel = default)
+    => Wrap(() => http.PostAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
+
+public ValueTask<Outcome<HttpResponseMessage>> PostJson<T>(Uri? requestUri, T body, JsonSerializerOptions? options = null, CancellationToken cancel = default)
+    => Wrap(() => http.PostAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
+
+// PutJson and PatchJson: same pattern via PutAsJsonAsync / PatchAsJsonAsync
+----
+
+=== T4.2 — `DeserializedJson` fixes (S1) and shared failure builder (S4)
+
+Method `DeserializedJson<T>` on `HttpResponseMessage` (lines 62–69):
+
+[source,csharp]
+----
+public async ValueTask<Outcome<T>> DeserializedJson<T>(JsonSerializerOptions? options = null) {
+    using (r) {
+        if (!r.IsSuccessStatusCode)
+            return HttpExtension.HttpError(r.StatusCode, r.ReasonPhrase);
+        if (Fail(await TryCatch(r.Content.ReadFromJsonAsync<T>(options ?? RzRecommendedJsonOptions)).ConfigureAwait(false), out var e, out var v))
+            return e.Trace($"Deserialize to {typeof(T).Name} failed");
+        return v is not null ? v : new ErrorInfo(INVALID_RESPONSE, "Response body is null");
+    }
+}
+----
+
+Two behavior changes live here: the `?? RzRecommendedJsonOptions` default and the `null`-result rejection.
+
+=== T4.3 — `ExtractError` status-code overload (S4)
+
+Replace lines 126–131 with two overloads; the old signature delegates conceptually but produces its (status-less) fallback:
+
+[source,csharp]
+----
+[PublicAPI]
+public static Outcome<T> ExtractError<T>(HttpStatusCode status, string? reasonPhrase, string body, JsonSerializerOptions? options) {
+    if (Success(JsonDeserialize<ErrorInfo>(body, options), out var errorInfo) && !string.IsNullOrEmpty(errorInfo.Code))
+        return errorInfo.Trace("From HTTP response");
+    return HttpExtension.HttpError(status, reasonPhrase, body);
+}
+
+[PublicAPI]
+public static Outcome<T> ExtractError<T>(string body, JsonSerializerOptions? options) {
+    if (Success(JsonDeserialize<ErrorInfo>(body, options), out var errorInfo) && !string.IsNullOrEmpty(errorInfo.Code))
+        return errorInfo.Trace("From HTTP response");
+    return new ErrorInfo(HTTP_ERROR, data: body);
+}
+----
+
+Update the three internal call sites to the status-carrying overload, passing `r.StatusCode` and `r.ReasonPhrase`:
+
+* `ExpectJson` line 83
+* `MustSucceed` line 99
+* `CheckSucceed` line 107
+
+=== T4.4 — `MustSucceed` short-circuit (S7.2)
+
+Method `MustSucceed` (lines 90–100): before reading the body, add:
+
+[source,csharp]
+----
+if (r.IsSuccessStatusCode && r.Content.Headers.ContentLength == 0) return unit;
+----
+
+The body read remains for the unknown-length and non-empty cases, and for all failure statuses.
+
+=== T4.5 — Ownership cleanup (S7.3)
+
+* `ExpectJson` (lines 75–84): remove `using var _ = r;`. On the success-status branch, `DeserializedJson` owns disposal. Wrap only the failure branch's body read in `using (r)`.
+* Task-based `DeserializedJson` (lines 134–139): remove the `using (r)` — the per-response `DeserializedJson` it delegates to always disposes.
+
+=== T4.6 — `ConfigureAwait(false)` (S7.1)
+
+The file is mostly compliant; fix line 138 (`return await r.DeserializedJson<T>(options);`) and any `await` added by this plan.
+
+== T5 — Tests
+
+Implement the cases in `20260726-http-extensions-test-plan.adoc`. New AOT cases go to `test/RZ.Foundation.AOT.Test/Extensions/` (TUnit conventions); new main-library cases go to `test/RZ.Foundation.Test/` (xUnit.v3 + FluentAssertions). One existing test is strengthened, none duplicated — see the test plan's dedup section.
+
+== Final Verification
+
+. `dotnet build RZ.Foundation.slnx` — zero warnings introduced.
+. `dotnet test RZ.Foundation.slnx` — all tests green, including pre-existing suites.
+. Leave the working tree uncommitted for owner review.

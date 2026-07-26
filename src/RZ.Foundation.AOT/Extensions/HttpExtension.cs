@@ -169,7 +169,7 @@ public static class HttpExtension
         public async ValueTask<Outcome<Stream>> ReadStream() {
             try{
                 if (Fail(await task.ConfigureAwait(false), out var e, out var r)) return e.Trace("Read response failed");
-                return await r.ReadStream().ConfigureAwait(false); // r.ReadStream() owns the response on both success and failure            }
+                return await r.ReadStream().ConfigureAwait(false); // r.ReadStream() owns the response on both success and failure
             }
             catch (Exception ex){
                 return ErrorFrom.Exception(ex);
@@ -179,7 +179,7 @@ public static class HttpExtension
 
     [PublicAPI]
     public static ValueTask<Outcome<Stream>> ReadStream(this Task<HttpResponseMessage> task)
-        => TryCatch(async () => await task).ReadStream();
+        => TryCatch(async () => await task.ConfigureAwait(false)).ReadStream();
 
     /// <summary>
     /// Builds the standard failure <see cref="ErrorInfo"/> for an unsuccessful HTTP response.

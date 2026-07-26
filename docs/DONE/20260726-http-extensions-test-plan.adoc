@@ -1,0 +1,166 @@
+= Test Plan: HTTP Extension Fixes and `Uri` Overloads
+Ruxo Zheng <ruxozheng@gmail.com>
+2026-07-26
+:toc:
+:toclevels: 3
+:sectnums:
+:source-highlighter: highlight.js
+
+== Scope
+
+Test cases for the changes specified in `20260726-http-extensions-fixes-and-uri-overloads.adoc` and planned in `20260726-http-extensions-dev-plan.adoc`. This document describes test *ideas and rough steps only* — no test code.
+
+*Placement conventions:*
+
+* AOT-side cases → `test/RZ.Foundation.AOT.Test/Extensions/` (TUnit: `[Test]`, `async ValueTask`, `await Assert.That(...)`).
+* Main-library cases → `test/RZ.Foundation.Test/` (xUnit.v3: `[Fact]`, FluentAssertions).
+
+*Shared test infrastructure ideas* (AOT project):
+
+* A stub `HttpMessageHandler` returning a canned `HttpResponseMessage` and capturing the incoming `HttpRequestMessage` (the existing `CapturingHandler` in `HttpTrySendTest.cs` is the model; consider promoting a variant to a shared helper).
+* A disposal-tracking `HttpContent` subclass (override `Dispose(bool)` and expose a `Disposed` flag) — `HttpResponseMessage.Dispose` cascades into its content, so this is the observable proxy for "the response was disposed".
+
+== Duplication Check Against Existing Tests
+
+Existing suites were inspected for overlap:
+
+[cols="2,3"]
+|===
+|Existing test |Relationship to this plan
+
+|`RZ.Foundation.AOT.Test/Extensions/HttpTrySendTest.cs`
+|Covers `TrySend` token forwarding and success path. *Not duplicated.* Case A7 below *modifies* its first test (assertion strengthening after the cancellation-mapping change) instead of adding a parallel test.
+
+|`RZ.Foundation.AOT.Test/Functional/TryCatchTest.cs`
+|Asserts `UNHANDLED` for a plain `Exception` and code passthrough for `ErrorInfoException`. Unaffected by the new mapping (no cancellation/timeout exceptions used). Cases A5/A6 extend coverage without overlap.
+
+|`RZ.Foundation.Test/Json/TypedClassConverterTest.cs`, `JsonSerializationTests.cs` (AOT)
+|Cover polymorphic serialization through `RzRecommendedJsonOptions` directly, not through the HTTP helpers. Case M1 tests the HTTP path specifically — no overlap.
+
+|All other suites
+|No HTTP-related coverage found (verified by content search across `test/`).
+|===
+
+No planned case re-tests behavior that an existing test already asserts.
+
+== AOT Test Cases (TUnit)
+
+=== A1 — `ReadStream` disposes the response on HTTP failure
+
+New behavior (spec S2). Steps:
+
+. Build an `HttpResponseMessage` with status 404 and a disposal-tracking content.
+. Call `response.ReadStream()`.
+. Assert the outcome is a failure with code `HTTP_ERROR`.
+. Assert the tracking content reports disposed.
+
+=== A2 — `ReadStream` transfers ownership on success
+
+Guards the fix against over-disposal. Steps:
+
+. Build a 200 response whose tracked content yields a readable stream.
+. Call `response.ReadStream()`; assert success and that the content is *not yet* disposed.
+. Read the stream to end (content should be intact), then dispose the returned stream.
+. Assert the content now reports disposed (via `OwnedStream` owner cascade).
+
+=== A3 — Task-chain `ReadStream` failure path
+
+Same as A1 but through `http.Get(...).ReadStream()` (the `ValueTask<Outcome<HttpResponseMessage>>` extension), using a stub handler returning 404. Assert failure and disposal.
+
+=== A4 — `Uri` overloads forward the request URI
+
+Spec S6. Steps (one test per verb, or one parameterized test):
+
+. Stub handler captures the outgoing `HttpRequestMessage`.
+. Call `Get`/`Post`/`Put`/`Patch`/`Delete` with an absolute `System.Uri`.
+. Assert captured `RequestUri` equals the passed value and the HTTP method matches.
+. Include one case passing `HttpCompletionOption.ResponseHeadersRead` to the new `Get` overload (asserts the overload resolves and succeeds; the option itself is consumed inside `HttpClient` and is not observable from a stub handler — note this limitation in the test comment).
+
+=== A5 — `ErrorFrom.Exception` cancellation/timeout mapping
+
+Spec S5. Direct unit tests on `ErrorFrom.Exception` (no HTTP involved):
+
+. `OperationCanceledException` → code `CANCELLED`.
+. `TaskCanceledException` with inner `TimeoutException` → code `TIMEOUT`.
+. Bare `TaskCanceledException` → code `CANCELLED` (it is an `OperationCanceledException`).
+. `TimeoutException` → code `TIMEOUT`.
+
+=== A6 — Mapping regression guards
+
+. Plain `Exception` still → `UNHANDLED` (also covered indirectly by `TryCatchTest`; this asserts it stays true adjacent to the new switch).
+. Exception class decorated with `[ErrorInfo("custom")]` still → `"custom"` (attribute path survives the rewrite).
+
+=== A7 — Strengthen existing `TrySend` cancellation test (modification, not new)
+
+`HttpTrySendTest.TrySend_forwards_cancellation_token_and_returns_failed_outcome` currently asserts only `IsFail`. After S5, add an assertion that the error code is `CANCELLED`. Update the in-test comment accordingly.
+
+=== A8 — `HttpError` helper shape
+
+Spec S4. Steps:
+
+. Call `HttpExtension.HttpError(HttpStatusCode.BadGateway, "Bad Gateway", "body-text")`.
+. Assert code `HTTP_ERROR`, message contains `BadGateway`, and `data` JSON contains `StatusCode`, `ReasonPhrase`, and `Body` fields with the given values.
+
+=== A9 — Verb wrapper regression (exception → failed outcome)
+
+Guards the `Wrap` refactor (spec S6 implementation). Steps:
+
+. Stub handler throws `InvalidOperationException`.
+. Call each rewritten verb once (a parameterized test over `Get`/`Post`/`Put`/`Patch`/`Delete`/`TrySend` is enough).
+. Assert a failed outcome with code `UNHANDLED` and the original message.
+
+== Main-Library Test Cases (xUnit.v3)
+
+=== M1 — `DeserializedJson` defaults to `RzRecommendedJsonOptions`
+
+Spec S1, the polymorphic round trip that today fails. Steps:
+
+. Take a type hierarchy registered via `RzJsonDerivedTypeAttribute` (reuse a fixture type from the existing `TypedClassConverter` tests if convenient).
+. Serialize an instance with `RzRecommendedJsonOptions` into a 200 response body (`StringContent`).
+. Call `response.DeserializedJson<Base>()` *without* passing options.
+. Assert success and correct concrete type.
+
+=== M2 — `DeserializedJson` rejects a `null` body
+
+Spec S1. Steps:
+
+. 200 response with body `null` (the four-character JSON literal).
+. Call `DeserializedJson<SomeClass>()`.
+. Assert failure with code `INVALID_RESPONSE` and message "Response body is null".
+
+=== M3 — `ExtractError` preserves the status code
+
+Spec S4. Steps:
+
+. Call the new overload with `HttpStatusCode.InternalServerError`, a reason phrase, and a non-`ErrorInfo` body (e.g., plain HTML).
+. Assert code `HTTP_ERROR` and that `data` contains `StatusCode: "InternalServerError"` and the body.
+. Second case: body is a serialized `ErrorInfo` with a code — assert that error's code survives (trace appended), status ignored.
+
+=== M4 — `ExpectJson` / `CheckSucceed` failure carries the status
+
+End-to-end confirmation that the call sites pass the status through. Steps:
+
+. 404 response with a non-`ErrorInfo` body; call `ExpectJson<T>()` — assert `HTTP_ERROR` failure whose `data` mentions `NotFound`.
+. Same via `CheckSucceed()`.
+
+=== M5 — `MustSucceed` short-circuits on known-empty body
+
+Spec S7.2. Steps:
+
+. 200 response with a content whose `ContentLength` header is `0` and whose read path records whether it was invoked (custom `HttpContent` counting `SerializeToStreamAsync` calls).
+. Call `MustSucceed()`; assert success *and* that the content was never read.
+. Regression pair: 200 with non-empty body still fails with `VALIDATION_FAILED`; 200 with unknown length and empty stream still succeeds (body is read in that case).
+
+=== M6 — JSON verb `Uri` overloads
+
+Spec S6. Steps:
+
+. Stub handler captures the request.
+. Call `PostJson`/`PutJson`/`PatchJson` with an absolute `System.Uri` and a small DTO.
+. Assert captured `RequestUri`, method, and that the body deserializes back with `RzRecommendedJsonOptions` (camelCase property check is sufficient).
+
+== Out of Scope
+
+* No test for `HttpCompletionOption` buffering behavior itself — not observable through a stub handler (noted in A4).
+* No `ConfigureAwait` tests — not meaningfully assertable; covered by review.
+* No tests for the unchanged legacy `ExtractError(string, options)` overload beyond M3's contrast case.

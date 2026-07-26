@@ -70,7 +70,7 @@ public readonly struct Outcome<T> : IEquatable<Outcome<T>>
     [Pure]
     public static implicit operator Outcome<T>(ErrorInfo value) => new(value);
 
-    [Pure]
+    [Pure, Obsolete("LanguageExt's Error is no longer supported")]
     public static implicit operator Outcome<T>(Error value) => new(ErrorFrom.Exception(value));
 
     [Pure]

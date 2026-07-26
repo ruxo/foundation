@@ -17,6 +17,8 @@ public sealed class HttpTrySendTest
 
         // The cancellation surfaces as a caught exception converted into a failed Outcome.
         await Assert.That(result.IsFail).IsTrue();
+        // ...and is reported as a cancellation rather than an unhandled fault.
+        await Assert.That(result.UnwrapError().Is(StandardErrorCodes.CANCELLED)).IsTrue();
         // The token must have been forwarded to the underlying SendAsync call.
         await Assert.That(handler.ReceivedToken.IsCancellationRequested).IsTrue();
     }

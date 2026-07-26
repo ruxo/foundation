@@ -57,7 +57,7 @@ An `Outcome<T>` is either a **success** carrying a `T` or a **failure** carrying
 
 ```csharp
 Outcome<int>  ok  = 42;                              // success, by implicit conversion
-Outcome<int>  bad = ErrorInfo.New(StandardErrorCodes.InvalidRequest, "Invalid parameter");  // failure, by a helper function with location attached
+Outcome<int>  bad = ErrorInfo.New(INVALID_REQUEST, "Invalid parameter");  // failure, by a helper function with location attached
 
 // Explicit factories when type inference needs a nudge:
 var a = SuccessOutcome(42);            // Outcome<int> success
@@ -70,7 +70,7 @@ A function returning `Outcome<T>` therefore reads naturally — just `return val
 
 ```csharp
 Outcome<int> Divide(int a, int b)
-    => b == 0 ? ErrorInfo.New(StandardErrorCodes.InvalidRequest, "division by zero") : a / b;
+    => b == 0 ? ErrorInfo.New(INVALID_REQUEST, "division by zero") : a / b;
 ```
 
 ## `ErrorInfo` — the structured replacement for `Exception`
@@ -78,28 +78,32 @@ Outcome<int> Divide(int a, int b)
 `ErrorInfo` is what `Outcome<T>` carries on failure. It is an immutable record designed to
 describe an error well enough that you never need an exception type per failure mode.
 
-| Field        | Purpose                                                        |
-|--------------|----------------------------------------------------------------|
-| `Code`       | Machine-readable category, e.g. `"not-found"`                  |
-| `Message`    | Human-readable description                                     |
-| `TraceId`    | Distributed-trace id, auto-filled from `Activity.Current`      |
-| `DebugInfo`  | Extra developer detail (omit in release responses)            |
-| `Data`       | Serialized payload associated with the error                  |
-| `Locations`  | The application-side call trail accumulated by `Trace()`      |
+| Field         | Purpose                                                              |
+|---------------|----------------------------------------------------------------------|
+| `Code`        | Machine-readable category, e.g. `"not-found"`                        |
+| `Message`     | Human-readable description                                           |
+| `TraceId`     | Distributed-trace id, auto-filled from `Activity.Current`            |
+| `DebugInfo`   | Extra developer detail (omit in release responses)                   |
+| `Data`        | Serialized payload associated with the error                         |
+| `InnerError`  | The underlying cause, when this error wraps another                  |
+| `SubErrors`   | Sibling failures, when several things failed at once                 |
+| `Locations`   | The application-side call trail accumulated by `Trace()`             |
 
-Use the well-known codes from `StandardErrorCodes` (`NotFound`, `InvalidRequest`, `Timeout`,
-`Duplication`, `HttpError`, `Unhandled`, `ValidationFailed`, …) rather than inventing strings:
+Use the well-known codes from `StandardErrorCodes` (`NOT_FOUND`, `INVALID_REQUEST`, `TIMEOUT`,
+`CANCELLED`, `DUPLICATION`, `HTTP_ERROR`, `UNHANDLED`, `VALIDATION_FAILED`, …) rather than
+inventing strings. Every code also exists under a legacy PascalCase name (`NotFound`) — the same
+string, kept for compatibility. **Prefer the UPPER_SNAKE_CASE form in new code**:
 
 ```csharp
-var notFound = ErrorInfo.New(NotFound, "user 42 does not exist");
-var invalid  = ErrorInfo.New(InvalidRequest, "email is required");
+var notFound = ErrorInfo.New(NOT_FOUND, "user 42 does not exist");
+var invalid  = ErrorInfo.New(INVALID_REQUEST, "email is required");
 
-// Inspect:
-notFound.Is(NotFound);        // true
+// Inspect — Is() searches InnerError and SubErrors too, not just the top-level Code:
+notFound.Is(NOT_FOUND);       // true
 notFound.IsNotFound();        // true  — shorthand for the common case
 
 // Re-tag a low-level error with higher-level context:
-var wrapped = dbError.Wrap(ServiceError, "failed to load user profile");
+var wrapped = dbError.Wrap(SERVICE_ERROR, "failed to load user profile");
 ```
 
 ## Synchronous flow
@@ -284,7 +288,7 @@ var maybe = await ThrowUnlessNotFound(Load(id));  // throws on real errors; null
 will map it to the right `Code` automatically; otherwise it becomes `Unhandled`:
 
 ```csharp
-[ErrorInfo(Duplication)]
+[ErrorInfo(DUPLICATION)]
 sealed class DuplicateKeyException(string msg) : Exception(msg);
 
 // Anywhere a caught exception needs to become an ErrorInfo:
@@ -292,8 +296,36 @@ ErrorInfo info = ErrorFrom.Exception(caughtException);   // honours [ErrorInfo]
 ErrorInfo prog = ErrorFrom.Program("invalid state");     // quick InvalidRequest with caller name
 ```
 
+Cancellation and timeouts get their own codes rather than being lumped into `Unhandled`, so a
+caller can tell "the user walked away" apart from "the service broke":
+
+| Caught exception                                    | `Code`      |
+|-----------------------------------------------------|-------------|
+| `TaskCanceledException` wrapping a `TimeoutException` | `TIMEOUT`   |
+| any other `OperationCanceledException`                | `CANCELLED` |
+| `TimeoutException`                                    | `TIMEOUT`   |
+
+(The first row is the shape `HttpClient` produces when its own request timeout elapses.)
+
+```csharp
+if (Fail(await CallService(ct), out var e, out var v)) {
+    if (e.Is(CANCELLED)) return;          // caller gave up — nothing to report
+    if (e.Is(TIMEOUT))   return e.Trace(); // worth retrying / alerting
+    return e.Trace();
+}
+```
+
+An `AggregateException` — several operations failing together — keeps all of its failures: each
+inner exception is mapped by the same rules and collected into `SubErrors`, so nothing is silently
+dropped. `Is(code)` searches those sub-errors as well.
+
 `ErrorInfoException` is the bridge type: it carries `Code` and `DebugInfo`, and round-trips
 via `.ToErrorInfo()`.
+
+> **Deprecated:** assigning a `LanguageExt.Common.Error` straight to an `Outcome<T>` still compiles
+> but is now marked obsolete, as the library moves away from depending on LanguageExt types in its
+> public surface. Convert explicitly instead — `ErrorFrom.Exception(error.ToException())` — or build
+> the `ErrorInfo` you actually want.
 
 ## Composing outcomes (Experimental)
 
@@ -331,12 +363,77 @@ var result = from u in FindUser(id)
 | Forward an error early                 | `if (Fail(x, out var e, out var v)) return e.Trace();`                                                 |
 | Treat not-found as non-error           | `FailButNotFound(x, out var e, out var v)`                                                             |
 | Turn a throwing call into an `Outcome` | `TryCatch(() => ...)` / `TryCatch(async ...)`                                                          |
-| Collapse to a value                    | `x.Match[README.md](src/RZ.Foundation/README.md)(onOk, onErr)` / `x.IfFail(default)`                   |
+| Collapse to a value                    | `x.Match(onOk, onErr)` / `x.IfFail(default)`                                                           |
 | Exit to exception-based code           | `x.Unwrap()` / `await ThrowIfError(task)`                                                              |
 | Collect an async stream                | `await TryCatch(stream).MakeList()` / `.MakeMutableList()`                                             |
 | Build a structured error               | `ErrorInfo.New(code, message)` / `StandardErrorCodes`                                                  |
 | Add app-level trace while propagating  | `error.Trace()`                                                                                        |
 | Wrap a low-level error in context      | `error.Wrap(code, message)`                                                                            |
+
+## HTTP helpers
+
+`RZ.Foundation.Extensions` puts the same railway over `HttpClient`. Every verb returns
+`ValueTask<Outcome<HttpResponseMessage>>` instead of throwing, and each accepts either a `string`
+URL or a `System.Uri`:
+
+```csharp
+using RZ.Foundation.Extensions;
+
+var r1 = await http.Get("https://api.example.com/users/42");
+var r2 = await http.Get(new Uri("https://api.example.com/users/42"));   // Uri overload
+var r3 = await http.Post(uri, content);   // also Put, Patch, Delete
+var r4 = await http.TrySend(request);     // named TrySend: HttpClient already has an instance Send
+```
+
+Reading the response is a single chained call — no intermediate variable, and the response is
+closed for you:
+
+```csharp
+if (Fail(await http.Get(uri).ReadString(), out var e, out var body)) return e.Trace();
+var bytes = await http.Get(uri).ReadByteArray();
+```
+
+A non-2xx status is a **failure**, carrying the `HttpError` code with the status code and reason
+phrase recorded in `Data` — so a 404 and a 500 are distinguishable without re-reading the response.
+
+### JSON over HTTP
+
+```csharp
+// Send
+await http.PostJson(uri, dto).MustSucceed();     // asserts 2xx AND an empty body
+await http.PutJson(uri, dto).CheckSucceed();     // asserts 2xx, ignores the body
+
+// Receive — chained straight off the verb
+if (Fail(await http.Get(uri).DeserializedJson<User>(), out var e, out var user)) return e.Trace();
+
+// ExpectJson / MustSucceed / CheckSucceed also exist on a response you already hold:
+if (Fail(await http.Get(uri), out var e2, out var response)) return e2.Trace();
+var u2 = await response.ExpectJson<User>();   // 2xx + body, else the server's own error
+```
+
+All of these default to `RzRecommendedJsonOptions`, so what you send and what you receive agree.
+Pass your own `JsonSerializerOptions` to override.
+
+When the server answers with an error, `ExpectJson` / `MustSucceed` / `CheckSucceed` first try to
+read the body as a serialized `ErrorInfo` — so a failure raised on the server arrives at the client
+with its original `Code` and `Message` intact. If the body is anything else (HTML, plain text), you
+get an `HttpError` carrying the status and the raw body.
+
+### Streaming
+
+`ReadStream` hands you the body as a `Stream`. The response stays alive as long as the stream does,
+and is disposed with it — so dispose the stream, and pass `ResponseHeadersRead` to avoid buffering
+the whole body first:
+
+```csharp
+var streamed = await http.Get(uri, HttpCompletionOption.ResponseHeadersRead).ReadStream();
+if (Fail(streamed, out var e, out var stream)) return e.Trace();
+await using (stream)                       // closes the response too
+    await stream.CopyToAsync(destination);
+```
+
+> Without `ResponseHeadersRead`, `HttpClient` buffers the entire body before the call returns, which
+> defeats the point of streaming a large download.
 
 ## Encryption (AES-GCM) ##
 

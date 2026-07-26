@@ -244,7 +244,7 @@ public static class ErrorFrom
         return new ErrorInfo(code,
                              e.Message,
                              innerError: e.InnerException?.Apply(Exception),
-                             subErrors: e.InnerException is AggregateException ae ? ae.InnerExceptions.Map(Exception) : null,
+                             subErrors: e is AggregateException ae ? ae.InnerExceptions.Map(Exception) : null,
                              stack: e.StackTrace);
     }
 
@@ -252,17 +252,5 @@ public static class ErrorFrom
                                       [CallerMemberName] string? caller = null) {
         var error = Exception(e);
         return new ErrorInfo(error.Code, $"[{caller}] {message}", data: data, debugInfo: debugInfo, innerError: error);
-    }
-
-    public static ErrorInfo Exception(Error e) {
-        var errorInfoAttr = from ex in e.Exception
-                            from attr in Optional(ex.GetType().GetCustomAttribute<ErrorInfoAttribute>())
-                            select attr.Code;
-        var subErrors = e is ManyErrors me ? me.Errors.Map(Exception) : Seq.empty<ErrorInfo>();
-        return new ErrorInfo(errorInfoAttr.IfNone(UNHANDLED),
-                             e.Message,
-                             innerError: e.Inner.Map(Exception).ToNullable(),
-                             subErrors: subErrors.IsEmpty ? null : subErrors,
-                             stack: e.Exception.ToNullable()?.StackTrace);
     }
 }
