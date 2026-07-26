@@ -9,48 +9,39 @@ using RZ.Foundation.Types;
 
 namespace RZ.Foundation.Extensions;
 
-public static class HttpExtensions
+public static class HttpJsonExtension
 {
     extension(HttpClient http)
     {
         [PublicAPI]
-        public async ValueTask<Outcome<HttpResponseMessage>> PostJson<T>([StringSyntax("Uri"), UriString("POST")] string? requestUri,
-                                                                         T body,
-                                                                         JsonSerializerOptions? options = null,
-                                                                         CancellationToken cancel = default) {
-            try{
-                return await http.PostAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel).ConfigureAwait(false);
-            }
-            catch (Exception e){
-                return ErrorFrom.Exception(e);
-            }
-        }
+        public ValueTask<Outcome<HttpResponseMessage>> PostJson<T>([StringSyntax("Uri"), UriString("POST")] string? requestUri, T body,
+                                                                   JsonSerializerOptions? options = null, CancellationToken cancel = default)
+            => Wrap(() => http.PostAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
 
         [PublicAPI]
-        public async ValueTask<Outcome<HttpResponseMessage>> PutJson<T>([StringSyntax("Uri"), UriString("PUT")] string? requestUri,
-                                                                        T body,
-                                                                        JsonSerializerOptions? options = null,
-                                                                        CancellationToken cancel = default) {
-            try{
-                return await http.PutAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel).ConfigureAwait(false);
-            }
-            catch (Exception e){
-                return ErrorFrom.Exception(e);
-            }
-        }
+        public ValueTask<Outcome<HttpResponseMessage>> PostJson<T>(Uri? requestUri, T body,
+                                                                   JsonSerializerOptions? options = null, CancellationToken cancel = default)
+            => Wrap(() => http.PostAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
 
         [PublicAPI]
-        public async ValueTask<Outcome<HttpResponseMessage>> PatchJson<T>([StringSyntax("Uri"), UriString("PATCH")] string? requestUri,
-                                                                          T body,
-                                                                          JsonSerializerOptions? options = null,
-                                                                          CancellationToken cancel = default) {
-            try{
-                return await http.PatchAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel).ConfigureAwait(false);
-            }
-            catch (Exception e){
-                return ErrorFrom.Exception(e);
-            }
-        }
+        public ValueTask<Outcome<HttpResponseMessage>> PutJson<T>([StringSyntax("Uri"), UriString("PUT")] string? requestUri, T body,
+                                                                  JsonSerializerOptions? options = null, CancellationToken cancel = default)
+            => Wrap(() => http.PutAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
+
+        [PublicAPI]
+        public ValueTask<Outcome<HttpResponseMessage>> PutJson<T>(Uri? requestUri, T body,
+                                                                  JsonSerializerOptions? options = null, CancellationToken cancel = default)
+            => Wrap(() => http.PutAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
+
+        [PublicAPI]
+        public ValueTask<Outcome<HttpResponseMessage>> PatchJson<T>([StringSyntax("Uri"), UriString("PATCH")] string? requestUri, T body,
+                                                                    JsonSerializerOptions? options = null, CancellationToken cancel = default)
+            => Wrap(() => http.PatchAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
+
+        [PublicAPI]
+        public ValueTask<Outcome<HttpResponseMessage>> PatchJson<T>(Uri? requestUri, T body,
+                                                                    JsonSerializerOptions? options = null, CancellationToken cancel = default)
+            => Wrap(() => http.PatchAsJsonAsync(requestUri, body, options ?? RzRecommendedJsonOptions, cancel));
     }
 
     extension(HttpResponseMessage r)
@@ -60,12 +51,20 @@ public static class HttpExtensions
         /// </summary>
         [PublicAPI]
         public async ValueTask<Outcome<T>> DeserializedJson<T>(JsonSerializerOptions? options = null) {
-            using (r)
-                return r.IsSuccessStatusCode
-                           ? Success(await TryCatch(r.Content.ReadFromJsonAsync<T>(options)).ConfigureAwait(false), out var v, out var e) ? v : e.Trace($"Deserialize to {typeof(T).Name} failed")
-                           : new ErrorInfo(HTTP_ERROR, $"({r.StatusCode}) HTTP failed",
-                                           data: ToJson(("StatusCode", r.StatusCode.ToString()),
-                                                        ("ReasonPhrase", r.ReasonPhrase)));
+            using (r){
+                if (!r.IsSuccessStatusCode)
+                    return HttpExtension.HttpError(r.StatusCode, r.ReasonPhrase);
+
+                T? v;
+                try{
+                    v = await r.Content.ReadFromJsonAsync<T>(options ?? RzRecommendedJsonOptions).ConfigureAwait(false);
+                }
+                catch (Exception ex){
+                    return ErrorFrom.Exception(ex).Trace($"Deserialize to {typeof(T).Name} failed");
+                }
+
+                return v is null ? ErrorInfo.New(INVALID_RESPONSE, "Response body is null") : v;
+            }
         }
 
         /// <summary>
@@ -121,6 +120,14 @@ public static class HttpExtensions
             => from r in task
                from _ in r.CheckSucceed(options)
                select unit;
+
+        [PublicAPI]
+        public async ValueTask<Outcome<T>> DeserializedJson<T>(JsonSerializerOptions? options = null) {
+            if (Fail(await task.ConfigureAwait(false), out var e, out var r))
+                return e.Trace("Read response failed");
+            using (r)
+                return await r.DeserializedJson<T>(options);
+        }
     }
 
     public static Outcome<T> ExtractError<T>(string body, JsonSerializerOptions? options) {
@@ -131,14 +138,15 @@ public static class HttpExtensions
     }
 
     [PublicAPI]
-    public static async ValueTask<Outcome<T>> DeserializedJson<T>(this ValueTask<Outcome<HttpResponseMessage>> task, JsonSerializerOptions? options = null) {
-        if (Fail(await task.ConfigureAwait(false), out var e, out var r))
-            return e.Trace("Read response failed");
-        using (r)
-            return await r.DeserializedJson<T>(options);
-    }
-
-    [PublicAPI]
     public static ValueTask<Outcome<T>> DeserializedJson<T>(this Task<HttpResponseMessage> task, JsonSerializerOptions? options = null)
         => TryCatch(async () => await task.ConfigureAwait(false)).DeserializedJson<T>(options);
+
+    static async ValueTask<Outcome<HttpResponseMessage>> Wrap(Func<Task<HttpResponseMessage>> call) {
+        try{
+            return await call().ConfigureAwait(false);
+        }
+        catch (Exception e){
+            return ErrorFrom.Exception(e);
+        }
+    }
 }
