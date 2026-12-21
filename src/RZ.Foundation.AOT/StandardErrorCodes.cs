@@ -8,7 +8,7 @@ public static class StandardErrorCodes
 {
     #region Backward commpatible
 
-    public const string AuthenticationNeeded = "authenticaton-needed";
+    public const string AuthenticationNeeded = "authentication-needed";
 
     /// <summary>
     /// For cancellation from <see cref="System.Threading.CancellationToken"/>
@@ -38,7 +38,7 @@ public static class StandardErrorCodes
 
     #endregion
 
-    public const string AUTHENTICATION_NEEDED = "authenticaton-needed";
+    public const string AUTHENTICATION_NEEDED = "authentication-needed";
 
     /// <summary>
     /// For cancellation from <see cref="System.Threading.CancellationToken"/>
